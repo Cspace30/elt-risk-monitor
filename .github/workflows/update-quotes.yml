@@ -22,6 +22,9 @@ jobs:
       - name: 이전 시세 불러오기 (일부 지수 조회 실패 시 직전 값 유지)
         run: curl -sf "https://raw.githubusercontent.com/${{ github.repository }}/quotes/quotes.json?t=$(date +%s)" -o previous.json || echo '{}' > previous.json
 
+      - name: 이전 일별 종가 불러오기
+        run: curl -sf "https://raw.githubusercontent.com/${{ github.repository }}/quotes/history.json?t=$(date +%s)" -o previous-history.json || echo '{}' > previous-history.json
+
       - name: 시세 조회
         run: |
           cat > fetch-quotes.mjs <<'JSEOF'
@@ -62,15 +65,70 @@ jobs:
           JSEOF
           node fetch-quotes.mjs
 
+      - name: 일별 종가 조회 (차트 추이선용)
+        continue-on-error: true
+        run: |
+          cat > fetch-history.mjs <<'JSEOF'
+          // 지수 일별 종가를 받아 history.json 으로 저장 (3시간마다 한 번만 실제 조회)
+          import fs from 'node:fs';
+          const FROM = 20260101, EVERY = 3 * 3600 * 1000;
+          const YAHOO = { 'S&P500': '^GSPC', NIKKEI225: '^N225', EUROSTOXX50: '^STOXX50E', HSCEI: '^HSCE' };
+          const HEAD = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36' };
+          const ymd = (ms) => +new Date(ms).toISOString().slice(0, 10).replace(/-/g, '');
+          const get = async (url) => { const r = await fetch(url, { headers: HEAD, signal: AbortSignal.timeout(15000) }); if (!r.ok) throw new Error('HTTP ' + r.status); return r; };
+
+          async function yahoo(sym) {
+            let err;
+            for (const h of ['query1', 'query2']) {
+              try {
+                const r = (await (await get('https://' + h + '.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(sym) + '?interval=1d&range=5y')).json()).chart.result[0];
+                const off = r.meta.gmtoffset * 1000, close = r.indicators.quote[0].close, end = r.meta.currentTradingPeriod.regular.end * 1000;
+                const rows = r.timestamp.map((t, i) => [ymd(t * 1000 + off), close[i]]).filter((q) => q[1] > 0);
+                // 장이 끝나지 않은 날의 값은 종가가 아니므로 제외
+                return rows.filter((q) => !(q[0] === ymd(end + off) && Date.now() < end)).map((q) => [q[0], Math.round(q[1] * 100) / 100]);
+              } catch (e) { err = e; }
+            }
+            throw err;
+          }
+          // 야후는 KOSPI200 일별 종가를 하루치만 주므로 네이버 금융을 사용
+          async function kospi200() {
+            const t = await (await get('https://api.finance.naver.com/siseJson.naver?symbol=KPI200&requestType=1&startTime=' + FROM + '&endTime=20991231&timeframe=day')).text();
+            const rows = [...t.matchAll(/\["(\d{8})",\s*[\d.]+,\s*[\d.]+,\s*[\d.]+,\s*([\d.]+)/g)].map((m) => [+m[1], +m[2]]);
+            if (!rows.length) throw new Error('no rows');
+            const kst = new Date(Date.now() + 9 * 3600000);
+            return rows.filter((q) => !(q[0] === ymd(kst.getTime()) && kst.getUTCHours() < 16));
+          }
+
+          let prev = {};
+          try { prev = JSON.parse(fs.readFileSync('previous-history.json', 'utf8')); } catch (e) { }
+          if (prev.series && Date.now() - (prev.updatedAt || 0) < EVERY) {
+            fs.writeFileSync('history.json', JSON.stringify(prev)); console.log('history: 최근 갱신됨 - 그대로 유지');
+          } else {
+            const series = { ...(prev.series || {}) };
+            let ok = 0;
+            await Promise.all([['KOSPI200', kospi200], ...Object.entries(YAHOO).map(([k, s]) => [k, () => yahoo(s)])].map(async ([k, f]) => {
+              try {
+                const m = new Map(series[k] || []);
+                (await f()).forEach(([d, v]) => { if (d >= FROM) m.set(d, v); });
+                series[k] = [...m].sort((a, b) => a[0] - b[0]); ok++; console.log('OK  ', k, series[k].length + '일', series[k].at(-1).join(' '));
+              } catch (e) { console.log('FAIL', k, String(e.message || e)); }
+            }));
+            if (Object.keys(series).length) fs.writeFileSync('history.json', JSON.stringify({ updatedAt: ok ? Date.now() : (prev.updatedAt || 0), series }));
+          }
+          JSEOF
+          node fetch-history.mjs
+
       - name: quotes 브랜치에 게시
         run: |
           if [ ! -f quotes.json ]; then echo "새 시세 없음 - 건너뜀"; exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           mkdir -p /tmp/pub && cp quotes.json /tmp/pub/quotes.json
+          if [ -f history.json ]; then cp history.json /tmp/pub/history.json; elif grep -q series previous-history.json; then cp previous-history.json /tmp/pub/history.json; fi
           git checkout --orphan quotes-tmp
           git rm -rf . > /dev/null 2>&1 || true
-          cp /tmp/pub/quotes.json quotes.json
+          cp /tmp/pub/*.json .
           git add quotes.json
+          if [ -f history.json ]; then git add history.json; fi
           git commit -m "update quotes" -q
           git push -f origin quotes-tmp:quotes
