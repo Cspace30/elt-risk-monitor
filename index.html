@@ -540,49 +540,34 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   var S = { risk: null, sched: null, hist: null, cfg: null, prods: [], spot: {}, items: [], q: '', sort: 'no', sel: null,
             calY: 0, calM: 0, off: {}, calNo: 'all', selDate: null, cd: REFRESH, view: '', viewOk: false, adminOk: false, loginMode: 'view' };
 
-  function defaultCfg() { return { viewHash: hp('elt1234'), adminHash: hp('admin1234'), loginOn: true, wm: '', pwChanged: false, adminChanged: false }; }
-  /* ---------- 공유 저장소(db) : 관리자가 올린 데이터를 모든 조회자가 같이 봄 ---------- */
-  var remote = { risk: null, sched: null, hist: null, cfg: null }, DB = null, DOCS = ['risk', 'sched', 'hist', 'cfg'];
-  function dbSet(key, obj) {
-    if (!DB) return Promise.resolve(false);
-    return DB.doc('elt/' + key).set(obj).then(function () { return true; });
-  }
-  function dbErr(e) { return (e && e.code === 'invalid_argument') ? '저장 권한이 없습니다. (관리자 권한 계정으로 열어야 저장됩니다)' : ('저장 실패: ' + ((e && e.message) || e)); }
-  function onDoc(key, d) {
-    try {
-      if (key === 'cfg') remote.cfg = d || null;
-      else if (key === 'risk' || key === 'sched') remote[key] = d ? { file: d.file, mtime: d.mtime, uploadedAt: d.uploadedAt, data: JSON.parse(d.json) } : null;
-      else if (key === 'hist') {
-        if (!d) { remote.hist = null; return Promise.resolve(); }
-        return Promise.all((d.keys || []).map(function (k, i) { return DB.doc('elt/hs' + i).get(); })).then(function (snaps) {
-          var series = {}; snaps.forEach(function (sn) { if (sn.exists) { var x = sn.data(); series[x.key] = JSON.parse(x.json); } });
-          remote.hist = { file: d.file, mtime: d.mtime, uploadedAt: d.uploadedAt, series: series };
-        });
-      }
-    } catch (e) { }
-    return Promise.resolve();
-  }
-  function dbInit() {
-    var done = {}, finish = function () { if (!S.ready) { S.ready = true; } };
-    var timer = setTimeout(function () { finish(); load(); route(true); }, 10000);
-    if (!(window.claude && window.claude.use)) { clearTimeout(timer); S.ready = true; return; }
-    window.claude.use('db').then(function (db) {
-      if (!db) { clearTimeout(timer); S.ready = true; load(); route(true); return; }
-      DB = db;
-      DOCS.forEach(function (k) {
-        db.doc('elt/' + k).onSnapshot(function (snap) {
-          Promise.resolve(onDoc(k, snap.exists ? snap.data() : null)).then(function () {
-            done[k] = true;
-            if (!S.ready && done.risk && done.sched && done.cfg && done.hist) { S.ready = true; clearTimeout(timer); }
-            if (S.ready) {
-              var old = S.cfg && S.cfg.viewHash; load();
-              if (S.cfg.viewHash !== old && S.viewOk) { S.viewOk = false; }
-              if (S.view === 'login' || S.view === 'loading' || S.view === '') route(); else if (S.view !== 'admin') route(true);
-            }
-          });
-        }, function () { done[k] = true; });
+  function defaultCfg() { return { viewHash: hp('elt1234'), loginOn: true, pwChanged: false }; }
+  /* ---------- 공용 저장소 : 관리자가 올린 데이터를 중계 서버에 저장하고 모든 접속자가 같은 내용을 봄 ---------- */
+  var remote = sget('elt.shared') || { rev: '', data: {} }, pulling = null; /* 서버에 연결되지 않으면 마지막으로 받은 내용을 사용 */
+  function api(path, body) {
+    var ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null, tm = setTimeout(function () { if (ctl) ctl.abort(); }, 20000);
+    var tok = sget('elt.tok', SS), head = { 'Content-Type': 'application/json' };
+    if (tok) head.Authorization = 'Bearer ' + tok.token;
+    return fetch(RELAY + path, { method: 'POST', headers: head, body: JSON.stringify(body), signal: ctl ? ctl.signal : undefined }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        clearTimeout(tm);
+        if (r.ok) return j;
+        throw new Error(j.error || '서버 오류 (' + r.status + ')');
       });
-    }, function () { S.ready = true; });
+    }, function () { clearTimeout(tm); throw new Error('서버에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.'); });
+  }
+  /* 서버의 최신 내용을 받아 적용. 바뀐 것이 있으면 true */
+  function pull(again) { /* again: 진행 중인 요청이 있으면 끝난 뒤 새로 받음 (저장 직후용) */
+    if (pulling) return again ? pulling.then(function () { return pull(); }) : pulling;
+    if (typeof fetch === 'undefined') return Promise.resolve(false);
+    pulling = getJson(RELAY + 'data?rev=' + encodeURIComponent(remote.rev)).then(function (j) {
+      pulling = null;
+      if (j.same || !j.rev || !j.data) return false;
+      var old = S.cfg && S.cfg.viewHash;
+      remote = { rev: j.rev, data: j.data }; sset('elt.shared', remote); load();
+      if (S.cfg.viewHash !== old) S.viewOk = sget('elt.ok', SS) === S.cfg.viewHash;
+      return true;
+    }, function () { pulling = null; return false; });
+    return pulling;
   }
   function newest(list, k) {
     var best = null;
@@ -591,12 +576,11 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   }
   function load() {
     var seed = window.__SEED || {};
-    var cfg = newest([remote.cfg, sget('elt.cfg'), seed.cfg ? JSON.parse(JSON.stringify(seed.cfg)) : null], 'ts') || defaultCfg();
-    if (!cfg.viewHash) cfg = defaultCfg();
-    S.cfg = cfg;
-    var r = newest([remote.risk, sget('elt.risk'), seed.risk], 'uploadedAt');
-    var s = newest([remote.sched, sget('elt.sched'), seed.sched], 'uploadedAt');
-    S.risk = r; S.sched = s; S.hist = newest([remote.hist, sget('elt.hist'), seed.hist], 'uploadedAt');
+    var cfg = newest([remote.data.cfg, seed.cfg], 'ts') || defaultCfg();
+    S.cfg = JSON.parse(JSON.stringify(cfg));
+    var r = newest([remote.data.risk, seed.risk], 'uploadedAt');
+    var s = newest([remote.data.sched, seed.sched], 'uploadedAt');
+    S.risk = r; S.sched = s; S.hist = newest([remote.data.hist, seed.hist], 'uploadedAt');
     S.prods = []; S.spot = {}; S.items = [];
     if (r && r.data) {
       var d = deRisk(JSON.parse(JSON.stringify(r.data)));
@@ -605,11 +589,15 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
     }
     if (s && s.data) S.items = deSched(s.data);
   }
-  function saveCfg(msgId, okText) {
-    S.cfg.ts = Date.now();
-    sset('elt.cfg', S.cfg);
-    if (!DB) { if (msgId) setMsg(msgId, okText + ' (이 브라우저에만 저장됨)', 'ok'); return; }
-    dbSet('cfg', S.cfg).then(function () { remote.cfg = JSON.parse(JSON.stringify(S.cfg)); if (msgId) setMsg(msgId, okText, 'ok'); }, function (e) { if (msgId) setMsg(msgId, dbErr(e), 'err'); });
+  function saveCfg(change, msgId, okText) {
+    var c = { viewHash: S.cfg.viewHash, loginOn: S.cfg.loginOn, pwChanged: S.cfg.pwChanged }, seen = S.viewOk;
+    Object.keys(change).forEach(function (k) { c[k] = change[k]; });
+    setMsg(msgId, '저장 중…', 'ok');
+    api('save', { kind: 'cfg', record: c }).then(function () {
+      if (seen) sset('elt.ok', c.viewHash, SS); /* 바꾼 관리자 본인은 다시 로그인하지 않아도 됨 */
+      return pull(true);
+    }).then(function () { if (S.view === 'admin') { app.innerHTML = viewAdmin(); setMsg(msgId, okText + ' 모든 접속자에게 적용됩니다.', 'ok'); } },
+      function (e) { setMsg(msgId, '저장 실패: ' + esc(e.message), 'err'); });
   }
   function logLogin(ok, who) {
     var l = sget('elt.log') || [];
@@ -663,11 +651,6 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
     return ok;
   }
   addAuto((window.__SEED || {}).auto);
-  function autoSeed() {
-    var o = {};
-    Object.keys(AUTO).forEach(function (k) { o[k] = Object.keys(AUTO[k]).sort().map(function (d) { return [+d, AUTO[k][d]]; }); });
-    return o;
-  }
   /* [[자정 ms, 종가], ...] 날짜순. 같은 날짜는 업로드한 엑셀 값을 우선 사용 */
   function seriesOf(k) {
     var stamp = S.hist ? S.hist.uploadedAt : 0;
@@ -1048,8 +1031,8 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   function fileInfo(o) { return o ? '현재 파일: <b>' + esc(o.file) + '</b> · 수정 ' + tstr(o.mtime) + (o.seed ? ' (기본 포함)' : ' (업로드됨)') : '현재 파일: <b>없음</b>'; }
   function viewAdmin() {
     var l = sget('elt.log') || [];
-    var shareNote = DB ? '<div class="warnbar" style="background:#eef4ff;border-color:#cddcf7;color:#1f4aa8">업로드한 데이터는 모든 접속자에게 공유됩니다. 저장은 이 페이지의 편집 권한(관리자) 계정에서만 가능합니다.</div>' : '';
-    var warnDefault = (!S.cfg.pwChanged || !S.cfg.adminChanged) ? '<div class="warnbar">⚠ 초기 비밀번호를 그대로 사용 중입니다. 변경해 주세요: ' + [!S.cfg.pwChanged ? '조회(초기값 elt1234)' : '', !S.cfg.adminChanged ? '관리자(초기값 admin1234)' : ''].filter(Boolean).join(', ') + '</div>' : '';
+    var shareNote = '<div class="warnbar" style="background:#eef4ff;border-color:#cddcf7;color:#1f4aa8">엑셀을 업로드하면 모든 접속자 화면에 자동으로 반영됩니다. (이미 접속 중인 화면은 1분 안에 바뀝니다)</div>';
+    var warnDefault = !S.cfg.pwChanged ? '<div class="warnbar">⚠ 조회 비밀번호가 초기값(elt1234) 그대로입니다. 변경해 주세요.</div>' : '';
     return '<div class="ahead"><b>관리자</b><div style="display:flex;gap:8px"><button class="hbtn" data-act="logout">로그아웃</button><button class="hbtn" data-act="tomon">조회 화면으로</button></div></div><div class="awrap">' + shareNote + warnDefault +
       '<div class="agrid">' +
       '<div class="acard"><h3>리스크 관리 엑셀</h3><div class="ds">회차별 기초자산 · 최초기준가격 · 차수별 배리어 · 평가일 · KI · 지수 현재가</div><div class="cf" id="cf-risk">' + fileInfo(S.risk) + '</div>' +
@@ -1061,9 +1044,8 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
       '<div class="nt">관리자 페이지는 지금처럼 관리자 비밀번호로 들어옵니다. 공용 비밀번호와 따로 관리됩니다.</div>' +
       '<details><summary>최근 로그인 기록</summary>' + (l.length ? '<table>' + l.slice(0, 20).map(function (r) { return '<tr><td>' + tstr(r[0]) + '</td><td>' + esc(r[1]) + '</td><td>' + (r[2] ? '성공' : '<span style="color:#d6243f">실패</span>') + '</td></tr>'; }).join('') + '</table>' : '<div style="padding:6px 0">기록이 없습니다.</div>') + '</details></div>' +
       '<div class="acard"><h3>지수 일별 종가 엑셀 <span class="on-b off">선택</span></h3><div class="ds" style="min-height:0">첫 행: 날짜 · KOSPI200 · S&amp;P500 · NIKKEI225 · EUROSTOXX50 · HSCEI (일별 종가). 일별 종가는 자동으로 수집되므로 올리지 않아도 추이선이 표시됩니다. 올리면 같은 날짜는 엑셀 값을 우선 사용합니다.</div><div class="cf" id="cf-hist">' + (S.hist ? '현재 파일: <b>' + esc(S.hist.file) + '</b> · 수정 ' + tstr(S.hist.mtime) + ' (업로드됨)' : '현재 파일: <b>없음</b>') + '</div>' +
-      '<div class="drop" data-up="hist"><b>여기를 눌러 파일 선택</b>또는 .xlsx 파일을 끌어다 놓기</div><input type="file" accept=".xlsx,.xlsm,.xls" hidden data-file="hist"><div style="display:flex;gap:8px"><button class="btn up-btn" data-do="hist" disabled>업로드</button>' + (S.hist ? '<button class="btn line up-btn" data-act="histdel">삭제</button>' : '') + '</div><div id="m-hist"></div></div>' +
-      (DB ? '' : '<div class="acard"><h3>공유용 파일 만들기</h3><div class="ds" style="min-height:0">① 위에서 엑셀을 올려 화면을 확인합니다. ② 아래 버튼으로 <b>index.html</b>을 내려받습니다. ③ 웹 호스팅(Netlify, Cloudflare Pages, GitHub Pages 등)에 이 파일로 교체하면 모든 접속자에게 반영됩니다. 현재 올라간 엑셀 데이터와 비밀번호 설정이 파일 안에 함께 들어갑니다.</div><div class="pwrow"><button class="btn" data-act="export">공유용 index.html 내려받기</button></div><div id="m-exp"></div></div>') +
-      '<div class="acard"><h3>관리자 비밀번호</h3><div class="ds" style="min-height:0">관리자 접속에 쓰는 비밀번호를 바꿉니다.</div><div class="pwrow"><input id="ap1" type="password" placeholder="새 관리자 비밀번호" autocomplete="new-password"><input id="ap2" type="password" placeholder="비밀번호 확인" autocomplete="new-password"><button class="btn" data-act="apchg">변경</button></div><div id="m-set"></div></div></div>';
+      '<div class="drop" data-up="hist"><b>여기를 눌러 파일 선택</b>또는 .xlsx 파일을 끌어다 놓기</div><input type="file" accept=".xlsx,.xlsm,.xls" hidden data-file="hist"><div style="display:flex;gap:8px"><button class="btn up-btn" data-do="hist" disabled>업로드</button>' + '<button class="btn line up-btn" data-act="histdel"' + (S.hist ? '' : ' hidden') + '>삭제</button>' + '</div><div id="m-hist"></div></div>' +
+      '<div class="acard"><h3>관리자 비밀번호</h3><div class="ds" style="min-height:0">관리자 접속에 쓰는 비밀번호를 바꿉니다. 8자 이상으로 정해 주세요.</div><div class="pwrow"><input id="ap1" type="password" placeholder="새 관리자 비밀번호" autocomplete="new-password"><input id="ap2" type="password" placeholder="비밀번호 확인" autocomplete="new-password"><button class="btn" data-act="apchg">변경</button></div><div id="m-set"></div></div></div>';
   }
 
   /* ---------- 업로드 처리 ---------- */
@@ -1076,47 +1058,43 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
     rd.onerror = function () { setMsg('m-' + kind, '파일을 읽지 못했습니다.', 'err'); };
     rd.onload = function () {
       try {
-        var rec = { file: f.name, mtime: f.lastModified || Date.now(), uploadedAt: Date.now() }, ok;
+        var rec = { file: f.name, mtime: f.lastModified || Date.now() };
         if (kind === 'risk') {
           var r = P.parseRisk(rd.result);
           if (!r.products.length) throw new Error('‘n호’ 회차 블록을 찾지 못했습니다. 리스크 관리 엑셀이 맞는지 확인해 주세요.');
           rec.data = serRisk(r);
-          return finishUp('risk', rec, '업로드 완료 · 회차 ' + r.products.length + '개, 지수 ' + Object.keys(r.spot).length + '개' + warnHtml(r.warns), { file: rec.file, mtime: rec.mtime, uploadedAt: rec.uploadedAt, json: JSON.stringify(rec.data) });
+          return finishUp('risk', rec, '업로드 완료 · 회차 ' + r.products.length + '개, 지수 ' + Object.keys(r.spot).length + '개' + warnHtml(r.warns));
         } else if (kind === 'sched') {
           var s = P.parseSchedule(rd.result);
           if (!s.items.length) throw new Error('일정 행을 찾지 못했습니다. (종목명 · 일정 · 날짜 · 금액 열 필요)');
           rec.data = serSched(s.items);
-          return finishUp('sched', rec, '업로드 완료 · 일정 ' + s.items.length + '건' + warnHtml(s.warns), { file: rec.file, mtime: rec.mtime, uploadedAt: rec.uploadedAt, json: JSON.stringify(rec.data) });
+          return finishUp('sched', rec, '업로드 완료 · 일정 ' + s.items.length + '건' + warnHtml(s.warns));
         } else {
           var h = P.parseHistory(rd.result), n = Object.keys(h.series).filter(function (k) { return h.series[k].length; });
           if (!n.length) throw new Error('지수 열을 찾지 못했습니다. (첫 행: 날짜, KOSPI200, S&P500 …)');
           var cut = new Date(2024, 10, 1).getTime(), ser = {};
           n.forEach(function (k) { ser[k] = h.series[k].filter(function (q) { return q[0] >= cut; }); });
           rec.series = ser;
-          return finishUp('hist', rec, '업로드 완료 · ' + n.join(', ') + warnHtml(h.warns), { file: rec.file, mtime: rec.mtime, uploadedAt: rec.uploadedAt, keys: n }, n.map(function (k, i) { return { key: k, json: JSON.stringify(ser[k]) }; }));
+          return finishUp('hist', rec, '업로드 완료 · ' + n.join(', ') + warnHtml(h.warns));
         }
       } catch (e) { setMsg('m-' + kind, '업로드 실패: ' + esc(e.message || e), 'err'); }
     };
     rd.readAsArrayBuffer(f);
   }
-  function finishUp(kind, rec, okMsg, doc, extra) {
-    var local = sset('elt.' + kind, rec);
-    var done = function (where) {
-      setMsg('m-' + kind, okMsg + where, 'ok'); pending[kind] = null;
-      if (kind === 'hist' && !DB) { /* 로컬 저장 */ }
-      load();
+  function finishUp(kind, rec, okMsg) {
+    var bt = $('[data-do="' + kind + '"]'); if (bt) bt.disabled = true;
+    setMsg('m-' + kind, '업로드 중…', 'ok');
+    api('save', { kind: kind, record: rec }).then(function () { return pull(true); }).then(function () {
+      pending[kind] = null;
+      if (S.view !== 'admin') return;
       var cf = $('#cf-' + kind); if (cf) cf.innerHTML = kind === 'hist' ? '현재 파일: <b>' + esc(rec.file) + '</b> · 수정 ' + tstr(rec.mtime) + ' (업로드됨)' : fileInfo(kind === 'risk' ? S.risk : S.sched);
       var dz = $('[data-up="' + kind + '"]'); if (dz) { dz.classList.remove('on'); dz.innerHTML = '<b>여기를 눌러 파일 선택</b>또는 .xlsx 파일을 끌어다 놓기'; }
-      var bt = $('[data-do="' + kind + '"]'); if (bt) bt.disabled = true;
-    };
-    if (!DB) { done(local ? '<br>※ 공유 저장소를 쓸 수 없어 이 브라우저에만 저장했습니다.' : '<br>※ 저장 공간이 부족해 이번 세션에서만 유지됩니다.'); return; }
-    var chain = Promise.resolve();
-    (extra || []).forEach(function (x, i) { chain = chain.then(function () { return dbSet('hs' + i, x); }); });
-    chain.then(function () { return dbSet(kind, doc); }).then(function () {
-      if (kind === 'risk' || kind === 'sched') remote[kind] = { file: rec.file, mtime: rec.mtime, uploadedAt: rec.uploadedAt, data: rec.data };
-      else remote.hist = { file: rec.file, mtime: rec.mtime, uploadedAt: rec.uploadedAt, series: rec.series };
-      done('<br>저장 완료 · 접속 중인 모든 사용자 화면에 반영됩니다.');
-    }, function (e) { setMsg('m-' + kind, '업로드 실패: ' + esc(dbErr(e)), 'err'); });
+      if (kind === 'hist') $('[data-act="histdel"]').hidden = false;
+      setMsg('m-' + kind, okMsg + '<br>모든 접속자에게 적용됩니다.', 'ok');
+    }, function (e) {
+      if (bt) bt.disabled = false;
+      setMsg('m-' + kind, '업로드 실패: ' + esc(e.message), 'err');
+    });
   }
   function pickFile(kind, f) {
     if (!f) return;
@@ -1124,23 +1102,6 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
     pending[kind] = f;
     var dz = $('[data-up="' + kind + '"]'); dz.classList.add('on'); dz.innerHTML = '<b>' + esc(f.name) + '</b>' + (f.size / 1024).toFixed(0) + ' KB · 업로드 버튼을 누르세요';
     $('[data-do="' + kind + '"]').disabled = false; setMsg('m-' + kind, '', '');
-  }
-
-  /* ---------- 공유용 HTML 만들기 (정적 호스팅용) ---------- */
-  function exportHtml() {
-    var sc = Array.prototype.slice.call(document.getElementsByTagName('script')), pick = function (f) { var x = sc.filter(f)[0]; return x ? x.textContent : null; };
-    var xl = pick(function (x) { return /XLSX/.test(x.textContent) && x.textContent.length > 100000; });
-    var pr = pick(function (x) { return x.textContent.indexOf('ELTParser') >= 0 && x.textContent.indexOf('parseRisk') >= 0 && x.textContent.length < 100000 && x.textContent.indexOf('window.__SEED') < 0 && x.textContent.indexOf('리스크 모니터 (단일') < 0; });
-    var ap = pick(function (x) { return x.textContent.indexOf('ELT 리스크 모니터 (단일 HTML') >= 0; });
-    var st = document.getElementsByTagName('style')[0];
-    if (!xl || !pr || !ap || !st) throw new Error('페이지 구성 요소를 찾지 못했습니다.');
-    var seed = { risk: S.risk, sched: S.sched, hist: S.hist, cfg: S.cfg, auto: autoSeed() };
-    var json = JSON.stringify(seed).replace(/</g, '\\u003c');
-    var html = '<!DOCTYPE html>\n<html lang="ko">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>리스크 모니터</title>\n<style>\n' + st.textContent + '\n</style>\n</head>\n<body>\n<div id="app"></div>\n<script>\n' + xl + '\n</' + 'script>\n<script>\n' + pr + '\n</' + 'script>\n<script>\nwindow.__SEED = ' + json + ';\n</' + 'script>\n<script>\n' + ap + '\n</' + 'script>\n</body>\n</html>';
-    var blob = new Blob([html], { type: 'text/html;charset=utf-8' }), a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = 'index.html'; document.body.appendChild(a); a.click();
-    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
-    return Math.round(html.length / 1024);
   }
 
   /* ---------- 워터마크 ---------- */
@@ -1177,19 +1138,29 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   document.addEventListener('submit', function (e) {
     if (e.target.id !== 'lf') return;
     e.preventDefault();
-    var pw = $('#pw').value, adm = S.loginMode === 'admin', ok = hp(pw) === (adm ? S.cfg.adminHash : S.cfg.viewHash);
-    logLogin(ok, adm ? '관리자' : '조회');
-    if (!ok) { $('#lerr').textContent = '비밀번호가 올바르지 않습니다.'; $('#pw').select(); return; }
-    if (adm) { S.adminOk = true; if (SS) sset('elt.adm', 1, SS); location.hash = '#admin'; } else { S.viewOk = true; if (SS) sset('elt.ok', S.cfg.viewHash, SS); location.hash = '#monitor'; }
-    route();
+    var pw = $('#pw').value, adm = S.loginMode === 'admin', bt = $('#lf .go');
+    var no = function (msg) { bt.disabled = false; if ($('#lerr')) { $('#lerr').textContent = msg; $('#pw').select(); } };
+    bt.disabled = true; $('#lerr').textContent = '';
+    if (adm) {
+      api('login', { pw: pw }).then(function (t) {
+        logLogin(true, '관리자'); S.adminOk = true; sset('elt.tok', t, SS); location.hash = '#admin';
+        return pull().then(function () { route(); });
+      }, function (x) { logLogin(false, '관리자'); no(x.message); });
+      return;
+    }
+    pull().then(function () { /* 비밀번호가 그사이 바뀌었을 수 있어 최신 설정으로 확인 */
+      var ok = hp(pw) === S.cfg.viewHash; logLogin(ok, '조회');
+      if (!ok) return no('비밀번호가 올바르지 않습니다.');
+      S.viewOk = true; sset('elt.ok', S.cfg.viewHash, SS); location.hash = '#monitor'; route();
+    });
   });
   document.addEventListener('click', function (e) {
     var t = e.target, el;
     if ((el = t.closest('[data-act]'))) {
       var a = el.getAttribute('data-act');
-      if (a === 'refresh') { load(); S.cd = REFRESH; route(true); fetchLive(true).then(function (ok) { if (ok) route(true); }); }
+      if (a === 'refresh') { load(); S.cd = REFRESH; route(true); Promise.all([fetchLive(true), pull()]).then(function (r) { if (r[0] || r[1]) route(true); }); }
       else if (a === 'admin') location.hash = '#admin';
-      else if (a === 'logout') { S.viewOk = false; S.adminOk = false; if (SS) { SS.removeItem('elt.ok'); SS.removeItem('elt.adm'); } location.hash = '#login'; route(); }
+      else if (a === 'logout') { S.viewOk = false; S.adminOk = false; if (SS) { SS.removeItem('elt.ok'); SS.removeItem('elt.tok'); } location.hash = '#login'; route(); }
       else if (a === 'toadmin') { app.innerHTML = viewLogin('admin'); applyWM(true); }
       else if (a === 'toview') { app.innerHTML = viewLogin('view'); applyWM(true); }
       else if (a === 'tomon') location.hash = '#monitor';
@@ -1198,17 +1169,16 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
         var p1 = $('#np1').value, p2v = $('#np2').value;
         if (p1.length < 4) return setMsg('m-pw', '비밀번호는 4자 이상이어야 합니다.', 'err');
         if (p1 !== p2v) return setMsg('m-pw', '비밀번호 확인이 일치하지 않습니다.', 'err');
-        S.cfg.viewHash = hp(p1); S.cfg.pwChanged = true; saveCfg('m-pw', '공용 비밀번호를 변경했습니다.'); $('#np1').value = $('#np2').value = '';
+        saveCfg({ viewHash: hp(p1), pwChanged: true }, 'm-pw', '공용 비밀번호를 변경했습니다.');
       }
-      else if (a === 'pwtoggle') { S.cfg.loginOn = !S.cfg.loginOn; saveCfg(); app.innerHTML = viewAdmin(); if (DB) setMsg('m-pw', '', ''); }
+      else if (a === 'pwtoggle') { saveCfg({ loginOn: !S.cfg.loginOn }, 'm-pw', S.cfg.loginOn ? '로그인을 껐습니다.' : '로그인을 켰습니다.'); }
       else if (a === 'apchg') {
         var q1 = $('#ap1').value, q2 = $('#ap2').value;
-        if (q1.length < 4) return setMsg('m-set', '관리자 비밀번호는 4자 이상이어야 합니다.', 'err');
+        if (q1.length < 8) return setMsg('m-set', '관리자 비밀번호는 8자 이상이어야 합니다.', 'err');
         if (q1 !== q2) return setMsg('m-set', '비밀번호 확인이 일치하지 않습니다.', 'err');
-        S.cfg.adminHash = hp(q1); S.cfg.adminChanged = true; saveCfg('m-set', '관리자 비밀번호를 변경했습니다.'); $('#ap1').value = $('#ap2').value = '';
+        api('password', { pw: q1 }).then(function (tk) { sset('elt.tok', tk, SS); setMsg('m-set', '관리자 비밀번호를 변경했습니다.', 'ok'); $('#ap1').value = $('#ap2').value = ''; }, function (x) { setMsg('m-set', '변경 실패: ' + esc(x.message), 'err'); });
       }
-      else if (a === 'export') { try { var kb = exportHtml(); setMsg('m-exp', 'index.html (' + kb + ' KB)을 내려받았습니다. 호스팅의 기존 파일을 이 파일로 교체하세요.', 'ok'); } catch (x) { setMsg('m-exp', '만들기 실패: ' + esc(x.message || x), 'err'); } }
-      else if (a === 'histdel') { try { LS && LS.removeItem('elt.hist'); } catch (x) { } remote.hist = null; if (DB) { DB.doc('elt/hist').delete().catch(function () { }); } load(); app.innerHTML = viewAdmin(); }
+      else if (a === 'histdel') { api('delete', { kind: 'hist' }).then(function () { return pull(true); }).then(function () { app.innerHTML = viewAdmin(); setMsg('m-hist', '삭제했습니다. 모든 접속자에게 적용됩니다.', 'ok'); }, function (x) { setMsg('m-hist', '삭제 실패: ' + esc(x.message), 'err'); }); }
       return;
     }
     if ((el = t.closest('.pi'))) { location.hash = '#monitor-' + el.getAttribute('data-no'); return; }
@@ -1245,7 +1215,7 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   setInterval(function () {
     if (S.view !== 'monitor' && S.view !== 'schedule') return;
     S.cd--;
-    if (S.cd <= 0) { S.cd = REFRESH; var a = document.activeElement; if (a && a.id === 'q') { S.cd = 10; var c = $('#cd'); if (c) c.textContent = S.cd + '초 후 갱신'; return; } load(); route(true); Promise.all([fetchLive(), fetchHist()]).then(function (r) { if (r[0] || r[1]) route(true); }); return; }
+    if (S.cd <= 0) { S.cd = REFRESH; var a = document.activeElement; if (a && a.id === 'q') { S.cd = 10; var c = $('#cd'); if (c) c.textContent = S.cd + '초 후 갱신'; return; } load(); route(true); Promise.all([fetchLive(), fetchHist(), pull()]).then(function (r) { if (r[0] || r[1] || r[2]) route(true); }); return; }
     var c2 = $('#cd'); if (c2) c2.textContent = S.cd + '초 후 갱신';
   }, 1000);
 
@@ -1254,9 +1224,10 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   fetchLive(true).then(function (ok) { if (ok && S.ready && (S.view === 'monitor' || S.view === 'schedule')) route(true); });
   fetchHist().then(function (ok) { if (ok && S.ready && (S.view === 'monitor' || S.view === 'schedule')) route(true); });
   load();
-  dbInit();
-  if (SS) { var ok = sget('elt.ok', SS); S.viewOk = ok === S.cfg.viewHash; S.adminOk = !!sget('elt.adm', SS); }
-  route();
+  var tk0 = sget('elt.tok', SS); S.adminOk = !!(tk0 && tk0.exp > Date.now());
+  var begin = function () { if (S.ready) return; S.ready = true; S.viewOk = sget('elt.ok', SS) === S.cfg.viewHash; route(); };
+  if (remote.rev) begin(); else { route(); setTimeout(begin, 6000); }
+  pull().then(function (ok) { if (!S.ready) begin(); else if (ok) { if (S.view === 'admin') app.innerHTML = viewAdmin(); else if (S.view !== 'login') route(true); else if (S.viewOk || !S.cfg.loginOn) route(); } });
 })();
 
 </script>
