@@ -459,7 +459,8 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   /* 상태 판정 기준 (필요 시 여기 숫자만 바꾸면 됩니다) */
   var NEAR = 0.05;     // 다음 상환 배리어까지 5%p 이내 미달 → '근접'
   var KI_WARN = 0.10;  // Worst 가 KI 배리어 + 10%p 이내 (또는 하회) → 'KI 주의'
-  var REFRESH = 10;    // 자동 갱신 주기(초)
+  var REFRESH = 60;    // 자동 갱신 주기(초)
+  var RELAY = 'https://elt-quotes.risk-board.workers.dev/'; // 시세 중계 서버 (실패하면 GitHub 의 quotes.json 사용)
   var MS_DAY = 86400000;
   var DOW = ['일', '월', '화', '수', '목', '금', '토'];
 
@@ -631,16 +632,21 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   }
   function fetchLive(force) {
     if (liveBusy || typeof fetch === 'undefined') return Promise.resolve(false);
-    if (!force && Date.now() - liveAt < 60000) return Promise.resolve(false);
+    if (!force && Date.now() - liveAt < 50000) return Promise.resolve(false);
     liveBusy = true; liveAt = Date.now();
-    var urls = quoteUrls();
-    var p = urls.reduce(function (chain, u) { return chain.catch(function () { return getJson(u); }); }, Promise.reject());
-    return p.then(function (j) {
-      var ok = false, now = Date.now(), fresh = j.updatedAt && now - j.updatedAt < LIVE_STALE;
+    var saved = function () { return quoteUrls().reduce(function (chain, u) { return chain.catch(function () { return getJson(u); }); }, Promise.reject()); };
+    var p = getJson(RELAY).catch(function () { return null; }).then(function (r) {
+      if (r && ORDER.every(function (k) { return r.quotes && r.quotes[k]; })) return [r];
+      return saved().then(function (g) { return r ? [g, r] : [g]; }, function (e) { if (r) return [r]; throw e; });
+    });
+    return p.then(function (list) {
+      var ok = false, now = Date.now();
+      list.forEach(function (j) { var fresh = j.updatedAt && now - j.updatedAt < LIVE_STALE;
       Object.keys(j.quotes || {}).forEach(function (k) {
         var q = j.quotes[k]; if (!q || !isFinite(q.price)) return;
+        if (LIVE[k] && q.t < LIVE[k].t) return; /* 더 오래된 시세로 덮어쓰지 않음 */
         LIVE[k] = { price: q.price, prev: q.prev, t: q.t, open: !!(fresh && q.start && now >= q.start && now <= q.end + 60000) }; ok = true;
-      });
+      }); });
       liveBusy = false; return ok;
     }, function () { liveBusy = false; return false; });
   }
@@ -1234,11 +1240,11 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   window.addEventListener('hashchange', function () { route(); });
   var rz; window.addEventListener('resize', function () { clearTimeout(rz); rz = setTimeout(drawChart, 150); });
 
-  /* 자동 갱신 (10초) */
+  /* 자동 갱신 (REFRESH 초) */
   setInterval(function () {
     if (S.view !== 'monitor' && S.view !== 'schedule') return;
     S.cd--;
-    if (S.cd <= 0) { S.cd = REFRESH; var a = document.activeElement; if (a && a.id === 'q') { var c = $('#cd'); if (c) c.textContent = S.cd + '초 후 갱신'; return; } load(); route(true); Promise.all([fetchLive(), fetchHist()]).then(function (r) { if (r[0] || r[1]) route(true); }); return; }
+    if (S.cd <= 0) { S.cd = REFRESH; var a = document.activeElement; if (a && a.id === 'q') { S.cd = 10; var c = $('#cd'); if (c) c.textContent = S.cd + '초 후 갱신'; return; } load(); route(true); Promise.all([fetchLive(), fetchHist()]).then(function (r) { if (r[0] || r[1]) route(true); }); return; }
     var c2 = $('#cd'); if (c2) c2.textContent = S.cd + '초 후 갱신';
   }, 1000);
 
