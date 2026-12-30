@@ -1156,7 +1156,8 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
   var app = document.getElementById('app');
   function route(keep) {
     var h = location.hash.replace(/^#\/?/, ''), parts = h.split('-'), v = parts[0] || 'monitor';
-    var scrollList = keep && $('#plist') ? $('#plist').scrollTop : 0, scrollBox = keep && $('#sbox') ? $('#sbox').scrollTop : 0, winY = keep ? window.scrollY : 0;
+    var stay = keep || (S.view === 'monitor' && v === 'monitor'); /* 회차만 바꿀 때는 목록과 화면 위치를 그대로 유지 */
+    var scrollList = stay && $('#plist') ? $('#plist').scrollTop : 0, scrollBox = keep && $('#sbox') ? $('#sbox').scrollTop : 0, winY = stay ? window.scrollY : 0;
     if (!S.ready) { S.view = 'loading'; app.innerHTML = '<div class="lgn"><div style="color:#c9d0e0;font-size:14px">불러오는 중…</div></div>'; applyWM(true); return; }
     if (v === 'admin') {
       if (!S.adminOk) { S.view = 'login'; app.innerHTML = viewLogin('admin'); applyWM(true); return; }
@@ -1168,9 +1169,9 @@ window.__SEED = /*SEED*/{"auto":{"KOSPI200":[[20260102,624.17],[20260105,648.74]
     else { S.view = 'monitor'; app.innerHTML = viewMonitor(parts[1]); var so = $('#sort'); if (so) so.value = S.sort; drawChart();
       var sb = $('#sbox');
       if (sb) { if (keep) sb.scrollTop = scrollBox; else { var hl = $('tr.hl', sb), rows = $$('tbody tr', sb); var idx = rows.indexOf(hl); if (idx > 0) sb.scrollTop = Math.max(0, rows[Math.max(0, idx - 2)].offsetTop - 34); } }
-      var pl = $('#plist'); if (pl) { if (keep) pl.scrollTop = scrollList; else { var sl = $('.pi.sel', pl); if (sl) pl.scrollTop = Math.max(0, sl.offsetTop - 120); } }
+      var pl = $('#plist'); if (pl) { if (stay) pl.scrollTop = scrollList; else { var sl = $('.pi.sel', pl); if (sl) pl.scrollTop = Math.max(0, sl.offsetTop - pl.offsetTop - 120); } }
     }
-    if (keep) window.scrollTo(0, winY); else window.scrollTo(0, 0);
+    if (stay) window.scrollTo(0, winY); else window.scrollTo(0, 0);
   }
 
   document.addEventListener('submit', function (e) {
